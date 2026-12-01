@@ -1,11 +1,13 @@
 """Pinterest Wallpaper: turns your Pinterest home feed into a desktop collage, refreshed daily.
 
 Commands (run with `py pinterest_wallpaper.py <command>`):
-    install    One-time setup: private Python env, Pinterest login, first collage, daily task.
+    install    One-time setup: private Python env, Pinterest login, first collage, daily task,
+               tray icon.
     run        Make a fresh collage now and set it as the wallpaper.
+    tray       The tray-icon control panel (starts automatically when you sign in).
     login      Log in to Pinterest again (only needed if the login expires).
     restore    Put your original wallpaper back.
-    uninstall  Remove the daily task and restore your original wallpaper.
+    uninstall  Remove the daily task and tray icon, and restore your original wallpaper.
 
 Everything lives in %USERPROFILE%\\PinterestWallpaper (log.txt is there too).
 """
@@ -31,11 +33,13 @@ from pathlib import Path
 
 APP_NAME = "PinterestWallpaper"
 TASK_NAME = "Pinterest Wallpaper"
+TRAY_TASK_NAME = "Pinterest Wallpaper Tray"
 # Kept in the user folder rather than AppData: packaged (MSIX) apps get their AppData writes
 # redirected into a private sandbox, which the scheduled task would never see.
 APP_DIR = Path.home() / APP_NAME
 PROFILE_DIR = APP_DIR / "browser-profile"  # separate browser profile that holds only the Pinterest login
 PINS_DIR = APP_DIR / "pins"
+MANIFEST = PINS_DIR / "manifest.json"  # the latest pins in feed order, with their text scores
 WALL_DIR = APP_DIR / "wallpapers"
 VENV_DIR = APP_DIR / "venv"
 INSTALLED_SCRIPT = APP_DIR / "pinterest_wallpaper.py"
@@ -44,11 +48,24 @@ LOG_FILE = APP_DIR / "log.txt"
 
 HOME_URL = "https://www.pinterest.com/"
 LOGIN_URL = "https://www.pinterest.com/login/"
-DEPENDENCIES = ["playwright>=1.49", "pillow>=10"]
+DEPENDENCIES = [
+    "playwright>=1.49", "pillow>=10", "pystray>=0.19",
+    # Windows' built-in OCR, used to spot text-heavy pins
+    "winrt-runtime", "winrt-Windows.Foundation", "winrt-Windows.Foundation.Collections",
+    "winrt-Windows.Globalization", "winrt-Windows.Graphics.Imaging", "winrt-Windows.Media.Ocr",
+    "winrt-Windows.Storage", "winrt-Windows.Storage.Streams",
+]
 
 BACKGROUND = (18, 18, 18)
 KEEP_WALLPAPERS = 7
-GUI = sys.stdout is None  # True under pythonw.exe (Task Scheduler): no console to print to
+GUI = sys.stdout is None  # True under pythonw.exe (Task Scheduler, tray): no console to print to
+
+TEXT_LEVELS = {  # setting value -> label in the tray menu
+    "all": "Show all",
+    "fewer": "Hide long text posts",
+    "none": "Hide anything with text",
+}
+DEFAULT_SETTINGS = {"text_posts": "fewer", "keep_icons_clear": True, "paused": False}
 
 # Pin images look like https://i.pinimg.com/236x/ab/cd/ef/abcdef....jpg. Avatars use sizes like
 # 75x75_RS, so requiring a plain "<n>x" size filters them out.
@@ -79,6 +96,10 @@ class LoginRequired(Exception):
     pass
 
 
+class AlreadyRunning(Exception):
+    pass
+
+
 # ---------------------------------------------------------------- helpers
 
 def setup_logging() -> None:
@@ -102,6 +123,18 @@ def save_config(cfg: dict) -> None:
     CONFIG_FILE.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
 
+def get_settings(cfg: dict | None = None) -> dict:
+    """User settings (changed from the tray menu), with defaults filled in."""
+    cfg = load_config() if cfg is None else cfg
+    return {**DEFAULT_SETTINGS, **cfg.get("settings", {})}
+
+
+def change_setting(key: str, value) -> None:
+    cfg = load_config()
+    cfg.setdefault("settings", {})[key] = value
+    save_config(cfg)
+
+
 def message_box(text: str, ok_cancel: bool = False) -> bool:
     flags = 0x40 | 0x10000 | 0x40000 | (0x1 if ok_cancel else 0)  # info icon, foreground, topmost
     return ctypes.windll.user32.MessageBoxW(None, text, TASK_NAME, flags) == 1  # IDOK
@@ -117,7 +150,7 @@ def single_instance():
         msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
     except OSError:
         f.close()
-        raise RuntimeError("Another wallpaper update is already running.")
+        raise AlreadyRunning()
     try:
         yield
     finally:
@@ -403,6 +436,63 @@ def download_pins(paths: list[str]) -> list[Path]:
     return [r for r in results if r]
 
 
+def text_scores(files: list[Path]) -> dict[str, tuple[int, float]]:
+    """{file name: (word count, share of the image covered by words)} via Windows' built-in OCR.
+
+    Returns {} if OCR isn't available, in which case nothing gets filtered out.
+    """
+    try:
+        import asyncio
+
+        from winrt.windows.graphics.imaging import BitmapDecoder
+        from winrt.windows.media.ocr import OcrEngine
+        from winrt.windows.storage import FileAccessMode, StorageFile
+    except ImportError:
+        log.warning("Windows OCR packages aren't installed; text posts won't be filtered.")
+        return {}
+
+    async def score_all() -> dict[str, tuple[int, float]]:
+        engine = OcrEngine.try_create_from_user_profile_languages()
+        if engine is None:
+            log.warning("No OCR language is installed in Windows; text posts won't be filtered.")
+            return {}
+        scores = {}
+        for f in files:
+            try:
+                stream = await (await StorageFile.get_file_from_path_async(str(f))).open_async(FileAccessMode.READ)
+                bitmap = await (await BitmapDecoder.create_async(stream)).get_software_bitmap_async()
+                result = await engine.recognize_async(bitmap)
+                words = [w for line in result.lines for w in line.words]
+                area = sum(w.bounding_rect.width * w.bounding_rect.height for w in words)
+                scores[f.name] = (len(words), area / (bitmap.pixel_width * bitmap.pixel_height))
+            except Exception as e:  # unusual image format etc.: just don't score it
+                log.debug("OCR skipped %s: %s", f.name, e)
+        return scores
+
+    return asyncio.run(score_all())
+
+
+def too_much_text(words: int, coverage: float, level: str) -> bool:
+    # Measured on a real feed: text posts (essays, tweets, Tumblr screenshots, book quotes) have
+    # 20+ words covering 10-30% of the image; memes and captioned photos have 2-11 words; art and
+    # comics can have 20+ tiny words but under 2% coverage; photos are usually 0-1 (logos, noise).
+    long_read = words >= 20 and coverage >= 0.05
+    if level == "fewer":
+        return long_read
+    if level == "none":
+        return long_read or (words >= 5 and coverage >= 0.02) or (words >= 2 and coverage >= 0.15)
+    return False
+
+
+def load_manifest() -> list[dict] | None:
+    try:
+        pins = json.loads(MANIFEST.read_text(encoding="utf-8"))["pins"]
+    except (OSError, ValueError, KeyError):
+        return None
+    pins = [p for p in pins if (PINS_DIR / p["file"]).is_file()]
+    return pins or None
+
+
 def rounded_mask(size: tuple[int, int], radius: int):
     from PIL import Image, ImageDraw
 
@@ -529,39 +619,73 @@ def prune_wallpapers(current: Path) -> None:
 
 # ---------------------------------------------------------------- commands
 
+def offer_login(args, cfg: dict, today: str) -> bool:
+    """Not logged in: offer the login window. Returns True once the user has logged in."""
+    log.info("Not logged in to Pinterest.")
+    if GUI:
+        if args.if_needed:  # scheduled run: don't nag more than once a day
+            if cfg.get("login_prompted") == today:
+                return False
+            cfg["login_prompted"] = today
+            save_config(cfg)
+        if not message_box(
+            "You're not logged in to Pinterest (the login may have expired), "
+            "so a new wallpaper can't be made.\n\n"
+            "Click OK to open a window and log in. Close the window when you're done.",
+            ok_cancel=True,
+        ):
+            return False
+    return do_login()
+
+
+def collect_pins(args, cfg: dict, today: str, level: str) -> list[dict] | None:
+    """Fetch the feed, download the pins and score their text. None if the user isn't logged in."""
+    target = args.pins + (20 if level == "none" else 0)  # strict filtering drops more pins
+    try:
+        paths = fetch_feed(target)
+    except LoginRequired:
+        if not offer_login(args, cfg, today):
+            return None
+        paths = fetch_feed(target)
+    if not paths:
+        raise RuntimeError("No pins were found on your Pinterest home feed.")
+    files = download_pins(paths)
+    scores = text_scores(files)
+    pins = []
+    for f in files:
+        words, coverage = scores.get(f.name, (0, 0.0))
+        pins.append({"file": f.name, "words": words, "coverage": round(coverage, 4)})
+    MANIFEST.write_text(json.dumps({"fetched": dt.datetime.now().isoformat(timespec="seconds"),
+                                    "pins": pins}, indent=1), encoding="utf-8")
+    return pins
+
+
 def cmd_run(args) -> int:
     cfg = load_config()
+    settings = get_settings(cfg)
     today = dt.date.today().isoformat()
+    if args.if_needed and settings["paused"]:
+        log.info("Daily updates are paused; nothing to do.")
+        return 0
     if args.if_needed and cfg.get("last_update") == today:
         log.info("Already updated today; nothing to do.")
         return 0
+    level = args.text or settings["text_posts"]
     with single_instance():
-        try:
-            pins = fetch_feed(args.pins)
-        except LoginRequired:
-            log.info("Not logged in to Pinterest.")
-            if GUI:
-                if cfg.get("login_prompted") == today:
-                    return 2  # don't nag more than once a day
-                cfg["login_prompted"] = today
-                save_config(cfg)
-                if not message_box(
-                    "You're not logged in to Pinterest (the login may have expired), "
-                    "so today's wallpaper can't be made.\n\n"
-                    "Click OK to open a window and log in. Close the window when you're done.",
-                    ok_cancel=True,
-                ):
-                    return 2
-            if not do_login():
+        # --reuse rebuilds from the pins already downloaded (instant; used after a setting changes)
+        pins = load_manifest() if args.reuse else None
+        if pins is None:
+            pins = collect_pins(args, cfg, today, level)
+            if pins is None:
                 return 2
-            pins = fetch_feed(args.pins)
-        if not pins:
-            raise RuntimeError("No pins were found on your Pinterest home feed.")
+        files = [PINS_DIR / p["file"] for p in pins if not too_much_text(p["words"], p["coverage"], level)]
+        log.info("Left out %d of %d pins for text (setting: %s).", len(pins) - len(files), len(pins), level)
+        if not files:
+            files = [PINS_DIR / p["file"] for p in pins]
 
-        files = download_pins(pins)
         width, height = screen_size()
         icons = []
-        if not args.cover_icons:
+        if settings["keep_icons_clear"] and not args.cover_icons:
             try:
                 icons = desktop_icon_rects()
             except Exception as e:
@@ -591,6 +715,104 @@ def cmd_login(args) -> int:
         return 0 if do_login() else 2
 
 
+def tray_image():
+    """A small masonry-grid icon, drawn large and scaled down so the edges stay smooth."""
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle((0, 0, 255, 255), 52, fill=(28, 28, 28, 255))
+    colors = [(255, 107, 91), (242, 193, 78), (78, 205, 196), (179, 157, 219)]
+    columns = [[(30, 128), (142, 226)], [(30, 84), (98, 170), (184, 226)], [(30, 152), (166, 226)]]
+    n = 0
+    for c, tiles in enumerate(columns):
+        x = 30 + c * 68
+        for top, bottom in tiles:
+            draw.rounded_rectangle((x, top, x + 60, bottom), 14, fill=colors[n % len(colors)])
+            n += 1
+    return img.resize((64, 64), Image.LANCZOS)
+
+
+def cmd_tray(args) -> int:
+    """Tray-icon control panel. Click the icon to refresh; right-click for settings."""
+    import threading
+
+    import pystray
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    mutex = kernel32.CreateMutexW(None, False, "Local\\PinterestWallpaperTray")  # noqa: F841 (held until exit)
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        log.info("The tray icon is already running.")
+        return 0
+
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    script = str(Path(__file__).resolve())
+    busy = threading.Lock()
+
+    def launch(*command: str, done: str | None = None) -> None:
+        """Run one of this script's commands in the background (one at a time) and report problems."""
+        if not busy.acquire(blocking=False):
+            return
+
+        def work() -> None:
+            try:
+                icon.title = f"{TASK_NAME}: working..."
+                code = subprocess.run([str(pythonw), script, *command],
+                                      creationflags=subprocess.CREATE_NO_WINDOW).returncode
+                if code == 1:
+                    icon.notify("Something went wrong. Details are in log.txt.", TASK_NAME)
+                elif code == 3:
+                    icon.notify("A wallpaper update is already running.", TASK_NAME)
+                elif code == 0 and done:
+                    icon.notify(done, TASK_NAME)
+            finally:
+                icon.title = TASK_NAME
+                busy.release()
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def text_item(level: str, label: str):
+        def is_chosen(item) -> bool:
+            return get_settings()["text_posts"] == level
+
+        def choose() -> None:
+            change_setting("text_posts", level)
+            icon.update_menu()
+            launch("run", "--reuse")
+
+        return pystray.MenuItem(label, choose, checked=is_chosen, radio=True)
+
+    def toggle_item(label: str, key: str, rebuild: bool):
+        def is_on(item) -> bool:
+            return bool(get_settings()[key])
+
+        def flip() -> None:
+            change_setting(key, not get_settings()[key])
+            icon.update_menu()
+            if rebuild:
+                launch("run", "--reuse")
+
+        return pystray.MenuItem(label, flip, checked=is_on)
+
+    menu = pystray.Menu(
+        pystray.MenuItem("Refresh now", lambda: launch("run"), default=True),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Text posts", pystray.Menu(*(text_item(k, v) for k, v in TEXT_LEVELS.items()))),
+        toggle_item("Keep desktop icons clear", "keep_icons_clear", rebuild=True),
+        toggle_item("Pause daily updates", "paused", rebuild=False),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Open wallpapers folder", lambda: os.startfile(WALL_DIR)),
+        pystray.MenuItem("Log in to Pinterest", lambda: launch("login", done="You're logged in to Pinterest.")),
+        pystray.MenuItem("Restore original wallpaper", lambda: launch("restore")),
+        pystray.MenuItem("Quit tray icon", lambda: icon.stop()),
+    )
+    icon = pystray.Icon(APP_NAME, tray_image(), TASK_NAME, menu)
+    log.info("Tray icon started.")
+    icon.run()
+    return 0
+
+
 def cmd_restore(args) -> int:
     orig = load_config().get("original")
     if not orig:
@@ -617,39 +839,53 @@ def ps_quote(value) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def register_task(at: str) -> None:
+def register_tasks(at: str) -> None:
+    """Two scheduled tasks: the daily update, and the tray icon at sign-in (started right away).
+
+    Task Scheduler is used for the tray too (rather than the Startup folder or the Run registry
+    key) because it also works when this is installed from inside a packaged (MSIX) app.
+    """
     pythonw = VENV_DIR / "Scripts" / "pythonw.exe"
-    argument = f'"{INSTALLED_SCRIPT}" run --if-needed'
+    daily_arg = f'"{INSTALLED_SCRIPT}" run --if-needed'
+    tray_arg = f'"{INSTALLED_SCRIPT}" tray'
     powershell(f"""
 $ErrorActionPreference = 'Stop'
 $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-$action = New-ScheduledTaskAction -Execute {ps_quote(pythonw)} -Argument {ps_quote(argument)} -WorkingDirectory {ps_quote(APP_DIR)}
+$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+
+$action = New-ScheduledTaskAction -Execute {ps_quote(pythonw)} -Argument {ps_quote(daily_arg)} -WorkingDirectory {ps_quote(APP_DIR)}
 $daily = New-ScheduledTaskTrigger -Daily -At {ps_quote(at)}
 $logon = New-ScheduledTaskTrigger -AtLogOn -User $user
 $logon.Delay = 'PT2M'
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -RunOnlyIfNetworkAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 20) -MultipleInstances IgnoreNew
-$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
 Register-ScheduledTask -TaskName {ps_quote(TASK_NAME)} -Description 'Sets the desktop wallpaper to a collage of your Pinterest home feed, once a day.' -Action $action -Trigger @($daily, $logon) -Settings $settings -Principal $principal -Force | Out-Null
+
+$trayAction = New-ScheduledTaskAction -Execute {ps_quote(pythonw)} -Argument {ps_quote(tray_arg)} -WorkingDirectory {ps_quote(APP_DIR)}
+$trayLogon = New-ScheduledTaskTrigger -AtLogOn -User $user
+$traySettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName {ps_quote(TRAY_TASK_NAME)} -Description 'Tray icon for Pinterest Wallpaper: refresh and settings.' -Action $trayAction -Trigger $trayLogon -Settings $traySettings -Principal $principal -Force | Out-Null
+Start-ScheduledTask -TaskName {ps_quote(TRAY_TASK_NAME)}
 """)
 
 
-SHORTCUTS = {
-    "Update wallpaper now.cmd": "run",
-    "Log in to Pinterest.cmd": "login",
-    "Restore original wallpaper.cmd": "restore",
-    "Uninstall.cmd": "uninstall",
+SHORTCUTS = {  # file name -> (command, runs without a console window)
+    "Update wallpaper now.cmd": ("run", False),
+    "Show tray icon.cmd": ("tray", True),
+    "Log in to Pinterest.cmd": ("login", False),
+    "Restore original wallpaper.cmd": ("restore", False),
+    "Uninstall.cmd": ("uninstall", False),
 }
 
 
 def write_shortcuts() -> None:
     """Double-clickable .cmd files in the app folder, so nobody has to type commands."""
-    for name, command in SHORTCUTS.items():
-        (APP_DIR / name).write_text(
-            "@echo off\n"
-            f'"%~dp0venv\\Scripts\\python.exe" "%~dp0pinterest_wallpaper.py" {command}\n'
-            "pause\n",
-            encoding="ascii",  # text mode on Windows turns \n into \r\n
-        )
+    for name, (command, windowless) in SHORTCUTS.items():
+        if windowless:
+            body = f'start "" "%~dp0venv\\Scripts\\pythonw.exe" "%~dp0pinterest_wallpaper.py" {command}\n'
+        else:
+            body = f'"%~dp0venv\\Scripts\\python.exe" "%~dp0pinterest_wallpaper.py" {command}\npause\n'
+        # text mode on Windows turns \n into \r\n
+        (APP_DIR / name).write_text("@echo off\n" + body, encoding="ascii")
 
 
 def cmd_install(args) -> int:
@@ -658,7 +894,7 @@ def cmd_install(args) -> int:
     if not py.exists():
         print("Creating a private Python environment...")
         subprocess.run([sys.executable, "-m", "venv", str(VENV_DIR)], check=True)
-    print("Installing Playwright and Pillow (first time takes a minute)...")
+    print("Installing Playwright, Pillow, pystray and Windows OCR (first time takes a minute)...")
     subprocess.run(
         [str(py), "-m", "pip", "install", "--disable-pip-version-check", "--quiet", "--upgrade", *DEPENDENCIES],
         check=True,
@@ -674,17 +910,20 @@ def cmd_install(args) -> int:
         print("The first collage didn't work (see log above); the daily task was NOT installed.")
         return result.returncode
 
-    register_task(args.time)
+    register_tasks(args.time)
     print(f"\nDone. Your wallpaper will refresh every day at {args.time} (or soon after you sign in).")
+    print("Click the tray icon (bottom-right, maybe under the ^ arrow) to refresh; right-click it for settings.")
     print(f"Files and log: {APP_DIR}")
     return 0
 
 
 def cmd_uninstall(args) -> int:
-    powershell(
-        f"Unregister-ScheduledTask -TaskName {ps_quote(TASK_NAME)} -Confirm:$false -ErrorAction SilentlyContinue"
-    )
-    log.info("Removed the daily task.")
+    powershell("\n".join(
+        f"Stop-ScheduledTask -TaskName {ps_quote(name)} -ErrorAction SilentlyContinue\n"
+        f"Unregister-ScheduledTask -TaskName {ps_quote(name)} -Confirm:$false -ErrorAction SilentlyContinue"
+        for name in (TRAY_TASK_NAME, TASK_NAME)
+    ))
+    log.info("Removed the daily task and the tray icon.")
     if not args.keep_wallpaper:
         cmd_restore(args)
     log.info("Your files are still in %s; delete that folder to remove everything.", APP_DIR)
@@ -702,12 +941,17 @@ def main() -> int:
     run.add_argument("--no-set", action="store_true", help="build the collage but don't change the wallpaper")
     run.add_argument("--cover-icons", action="store_true",
                      help="fill the whole screen, even behind desktop icons (default: keep them clear)")
+    run.add_argument("--text", choices=list(TEXT_LEVELS),
+                     help="text posts: all, fewer (hide long ones) or none (default: your tray setting)")
+    run.add_argument("--reuse", action="store_true",
+                     help="rebuild from the pins already downloaded instead of fetching the feed")
 
+    sub.add_parser("tray", help="show the tray-icon control panel")
     sub.add_parser("login", help="log in to Pinterest")
     sub.add_parser("restore", help="put your original wallpaper back")
     inst = sub.add_parser("install", help="set everything up and schedule a daily update")
     inst.add_argument("--time", default="08:00", help="daily update time, HH:MM (default 08:00)")
-    uninst = sub.add_parser("uninstall", help="remove the daily task and restore your wallpaper")
+    uninst = sub.add_parser("uninstall", help="remove the daily task and tray icon, and restore your wallpaper")
     uninst.add_argument("--keep-wallpaper", action="store_true", help="leave the current collage in place")
 
     args = parser.parse_args()
@@ -716,11 +960,14 @@ def main() -> int:
 
     setup_logging()
     commands = {
-        "run": cmd_run, "login": cmd_login, "restore": cmd_restore,
+        "run": cmd_run, "tray": cmd_tray, "login": cmd_login, "restore": cmd_restore,
         "install": cmd_install, "uninstall": cmd_uninstall,
     }
     try:
         return commands[args.command](args)
+    except AlreadyRunning:
+        log.info("Another wallpaper update is already running.")
+        return 3
     except Exception:
         log.exception("%s failed", args.command)
         return 1
