@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# Runtime data, in case the app folder is ever pointed here. Never commit these:
+# browser-profile holds your Pinterest login; the rest is your feed and settings.
+browser-profile/
+pins/
+wallpapers/
+config.json
+log*.txt
+run.lock
+original-wallpaper.*
+*.cmd
