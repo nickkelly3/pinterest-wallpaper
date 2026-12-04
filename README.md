@@ -86,7 +86,10 @@ py pinterest_wallpaper.py tray | login | restore | uninstall
 
 1. A headless Chrome (or Edge) uses a **separate browser profile** that holds only your
    Pinterest login. It loads pinterest.com, scrolls the home feed and collects the image URLs
-   of about 60 pins, skipping any card labelled *Promoted* or *Sponsored*.
+   of about 60 pins, one image per pin (the first slide of a carousel). Ads are left out:
+   ordinary pins link to their own Pinterest page, while ads link straight to the advertiser's
+   site (or are labelled *Promoted*/*Sponsored*). If a run finds no ads at all, `log.txt`
+   warns that Pinterest may have changed its page.
 2. It downloads the images from Pinterest's image CDN (`i.pinimg.com`).
 3. Windows' built-in OCR (`Windows.Media.Ocr`) counts the words in each image and how much of
    the image they cover. Text posts have 20+ words covering at least 5% of the image. Comics and

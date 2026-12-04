@@ -74,19 +74,23 @@ PIN_URL = re.compile(
     re.I,
 )
 
+# One entry per feed card. Ads are recognised by how they link, not only by their label: in
+# Dec 2026 Pinterest stopped putting "Sponsored" in the card text, but every ad still links
+# straight to the advertiser's site, while ordinary pins link to their own /pin/<id>/ page.
 COLLECT_JS = r"""
-() => {
-  const out = [];
-  for (const img of document.querySelectorAll('img[src*="i.pinimg.com"]')) {
-    const card = img.closest('[data-grid-item]');
-    if (!card) continue;
-    out.push({
-      src: img.currentSrc || img.src,
-      ad: /\b(promoted|sponsored)\b/i.test(card.innerText || ''),
-    });
-  }
-  return out;
-}
+() => [...document.querySelectorAll('[data-grid-item]')].map(card => {
+  const links = [...card.querySelectorAll('a[href]')].map(a => {
+    try { return new URL(a.getAttribute('href'), location.href); } catch (e) { return null; }
+  }).filter(Boolean);
+  const onPinterest = u => /(^|\.)pinterest\.[a-z.]+$/i.test(u.hostname) || u.hostname === 'pin.it';
+  const labelled = /\b(promoted|sponsored)\b/i.test(card.innerText || '');
+  const outbound = links.some(u => !onPinterest(u));
+  const pinPage = links.some(u => onPinterest(u) && /^\/pin\/\d+/.test(u.pathname));
+  return {
+    srcs: [...card.querySelectorAll('img[src*="i.pinimg.com"]')].map(img => img.currentSrc || img.src),
+    ad: labelled || outbound || !pinPage,
+  };
+})
 """
 
 log = logging.getLogger(APP_NAME)
@@ -387,11 +391,13 @@ def fetch_feed(target: int) -> list[str]:
             idle = 0
             for _ in range(80):
                 before = len(pins)
-                for item in page.evaluate(COLLECT_JS):
-                    m = PIN_URL.match(item["src"])
+                for card in page.evaluate(COLLECT_JS):
+                    # first real pin image only: carousels hold several slides of one pin,
+                    # and small avatar images don't match PIN_URL
+                    m = next((m for m in map(PIN_URL.match, card["srcs"]) if m), None)
                     if not m:
                         continue
-                    if item["ad"]:
+                    if card["ad"]:
                         ads.add(m["path"])
                     elif m["path"] not in ads:
                         pins.setdefault(m["path"], None)
@@ -405,6 +411,10 @@ def fetch_feed(target: int) -> list[str]:
         finally:
             ctx.close()
     log.info("Collected %d pins from the home feed (skipped %d ads).", len(pins), len(ads))
+    if not ads and len(pins) >= 40:
+        # Home feeds normally carry 10-40% ads, so none at all means Pinterest changed its page
+        log.warning("No ads were detected. Pinterest may have changed how it marks ads, "
+                    "so some may get into the collage; COLLECT_JS needs a look.")
     return list(pins)[:target]
 
 
